@@ -1,42 +1,60 @@
-# UTS Sistem Terdistribusi — Event Aggregator
+# UAS Sistem Terdistribusi — Event Aggregator
 
 **Nama:** Mohammad Rizky Kurniadinata
 **NIM:** 11231044
-**Mata Kuliah:** Sistem Terdistribusi dan Parallel (UTS)
+**Mata Kuliah:** Sistem Terdistribusi dan Parallel (UAS)
 
 ---
 
 ## Deskripsi Singkat
 
-Layanan **Event Aggregator** berbasis FastAPI yang menerima event dari satu atau lebih publisher, melakukan deduplikasi idempoten menggunakan SQLite persisten, dan menyediakan endpoint query untuk melihat event yang telah diproses beserta statistik sistem.
+Sistem **Pub-Sub Log Aggregator Terdistribusi** berbasis arsitektur multi-service (FastAPI, Redis, PostgreSQL). Sistem ini menerima event log dari publisher, memasukkannya ke dalam antrean (Redis), dan diproses oleh worker concurrent untuk memastikan deduplikasi yang kuat. Sistem menjamin **idempotency**, **deduplication** persisten, serta **transaksi/kontrol konkurensi** untuk mencegah race condition (sesuai Bab 8–9).
 
-Sistem dijalankan sepenuhnya di dalam **Docker container** dan dapat di-scale menggunakan **Docker Compose** untuk skenario multi-service (aggregator + publisher simulator).
+Seluruh sistem berjalan secara terisolasi di dalam **Docker Compose** network.
 
 ---
 
-## Asumsi
+## Arsitektur Layanan
 
-| # | Asumsi |
-|---|--------|
-| 1 | Setiap event memiliki kombinasi `(topic, event_id)` yang unik. Jika kombinasi tersebut sudah pernah diterima, event dianggap **duplikat** dan di-drop. |
-| 2 | Ordering dipertahankan secara **best-effort** melalui `asyncio.Queue` (FIFO). Tidak ada jaminan total-order lintas publisher konkuren. |
-| 3 | Dedup store menggunakan **SQLite lokal** (bukan database terdistribusi). Ini cukup untuk single-node deployment sesuai scope UTS. |
-| 4 | Publisher simulator berjalan sebagai container terpisah dan berkomunikasi ke aggregator via HTTP melalui Docker network. |
-| 5 | Data dedup persisten di volume Docker (`aggregator_data`), sehingga restart container tidak menghilangkan state deduplikasi. |
-| 6 | Validasi skema event menggunakan **Pydantic**. Event yang tidak memenuhi skema akan ditolak dengan HTTP `422`. |
-| 7 | Sistem dirancang untuk **single-node** (1 instance aggregator). Horizontal scaling memerlukan shared dedup store (e.g., Redis/PostgreSQL) yang di luar scope tugas ini. |
+```text
+Publisher ──HTTP POST──► Aggregator API ──RPUSH──► Redis (Broker)
+                                                        │
+                                                        ▼
+PostgreSQL ◄────INSERT ON CONFLICT DO NOTHING──── Worker Consumer (x3)
+(Storage)
+```
+
+1. **Aggregator (FastAPI)**: Menyediakan API `POST /publish` untuk menerima event dan `GET /events` untuk membaca event unik.
+2. **Broker (Redis)**: Bertindak sebagai _message queue_ internal yang asinkron.
+3. **Worker (Python)**: Consumer yang berjalan paralel (3 replika) mengambil pesan dari Redis secara concurrent dan memprosesnya secara atomik.
+4. **Storage (PostgreSQL)**: Menyimpan event yang ter-deduplikasi, audit log, dan status statistik yang diupdate melalui transaksi ACID (mencegah _lost update_ dan race condition).
+5. **Publisher Simulator**: Script Python yang mengirimkan >= 20.000 event dengan duplikasi terkonfigurasi untuk tujuan pengujian.
+
+---
+
+## Asumsi dan Kondisi Transaksi
+
+| Asumsi/Ketentuan            | Deskripsi                                                                                                                                                                  |
+| --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Deduplikasi Atomik**      | Event diidentifikasi dari kombinasi `(topic, event_id)`. Deduplikasi diatur pada level constraint unique database PostgreSQL.                                              |
+| **Idempotent Upsert**       | Worker menggunakan transaksi `INSERT ... ON CONFLICT (topic, event_id) DO NOTHING`. Worker yang memproses duplikat tidak akan error dan tidak akan melakukan double-count. |
+| **Isolation Level**         | `READ COMMITTED` digunakan pada Postgres. Sudah cukup mencegah _dirty read_ dan constraint unik menjaga _write skew_ pada duplikasi.                                       |
+| **Statistik Transaksional** | Update count dilakukan dalam skema `UPDATE stats SET value = value + 1` dalam satu transaksi dengan insert. Bebas dari _lost update_.                                      |
+| **Jaringan & Data**         | Seluruh trafik adalah internal Compose. Data Redis (AOF) dan Postgres di-mount pada `named volumes` agar tahan terhadap restart/crash.                                     |
 
 ---
 
 ## Event Schema
 
+Event dikirim dalam bentuk JSON (tunggal atau _array/batch_):
+
 ```json
 {
-  "topic": "string",
-  "event_id": "string (UUID unik)",
-  "timestamp": "ISO 8601 datetime",
-  "source": "string",
-  "payload": { "key": "value" }
+  "topic": "sensor.metrics",
+  "event_id": "8a32b1f0-4c12-4d2a-a9e9-11234b6f0011",
+  "timestamp": "2026-06-20T10:00:00Z",
+  "source": "docker-publisher",
+  "payload": { "value": 45.2, "unit": "celsius" }
 }
 ```
 
@@ -46,208 +64,120 @@ Sistem dijalankan sepenuhnya di dalam **Docker container** dan dapat di-scale me
 
 ### `POST /publish`
 
-Menerima satu event atau array of events untuk diproses.
+Menerima single event atau _array of events_. Endpoint merespons secara asinkron setelah memasukkan data ke Redis.
 
 - **Request Body:** single `Event` atau `List[Event]`
-- **Response:** `{ "status": "accepted", "count": <n> }`
-- **Error:** `422 Unprocessable Entity` jika skema tidak valid
-
-**Contoh (single):**
-```bash
-curl -X POST http://localhost:8080/publish \
-  -H "Content-Type: application/json" \
-  -d '{
-    "topic": "sensor",
-    "event_id": "evt-001",
-    "timestamp": "2026-04-26T10:00:00Z",
-    "source": "node-a",
-    "payload": {"temperature": 27.5}
-  }'
-```
-
-**Contoh (batch):**
-```bash
-curl -X POST http://localhost:8080/publish \
-  -H "Content-Type: application/json" \
-  -d '[
-    {"topic":"sensor","event_id":"evt-001","timestamp":"2026-04-26T10:00:00Z","source":"node-a","payload":{"temp":27.5}},
-    {"topic":"sensor","event_id":"evt-002","timestamp":"2026-04-26T10:00:01Z","source":"node-b","payload":{"temp":28.1}}
-  ]'
-```
+- **Response:** `{ "status": "accepted", "count": 1 }`
 
 ### `GET /events?topic=<topic>`
 
-Mengembalikan daftar event **unik** yang telah berhasil diproses, difilter berdasarkan `topic`.
-
-- **Query Parameter:** `topic` (wajib)
-- **Response:** `List[Event]`
-
-```bash
-curl http://localhost:8080/events?topic=sensor
-```
+Mengembalikan daftar event **unik** dari PostgreSQL berdasarkan `topic` terbaru.
 
 ### `GET /stats`
 
-Mengembalikan statistik agregasi sistem.
+Menampilkan statistik agregasi transaksional yang aktual.
 
-- **Response:**
-  ```json
-  {
-    "received": 200,
-    "unique_processed": 160,
-    "duplicate_dropped": 40,
-    "topics": ["sensor"],
-    "uptime": 42.17
-  }
-  ```
-
-| Field | Keterangan |
-|-------|-----------|
-| `received` | Total event yang diterima consumer (termasuk duplikat) |
-| `unique_processed` | Total event unik yang berhasil diproses |
-| `duplicate_dropped` | Total event duplikat yang dibuang |
-| `topics` | Daftar topic yang pernah diterima |
-| `uptime` | Uptime service dalam detik |
-
-### `GET /health`
-
-Health check endpoint untuk Docker/Compose.
-
-- **Response:** `{ "status": "ok" }`
-
----
-
-## Struktur Proyek
-
+```json
+{
+  "received": 20000,
+  "unique_processed": 14000,
+  "duplicate_dropped": 6000,
+  "topics": ["sensor.metrics", "sensor.alerts"],
+  "uptime": 120.5
+}
 ```
-project/
-├── src/
-│   ├── __init__.py          # Package marker
-│   ├── main.py              # FastAPI app + endpoint definitions
-│   ├── models.py            # Pydantic Event model
-│   ├── queue_worker.py      # asyncio.Queue + consumer worker
-│   ├── dedup_store.py       # SQLite-based persistent dedup store
-│   ├── stats.py             # Runtime statistics (uptime)
-│   └── publisher_sim.py     # Publisher simulator (Python)
-├── tests/
-│   └── test_aggregator.py   # Unit tests (pytest)
-├── scripts/
-│   └── send_events.sh       # Helper script
-├── requirements.txt         # Python dependencies
-├── Dockerfile               # Container image definition
-├── docker-compose.yml       # Multi-service orchestration
-├── README.md                # Dokumentasi ini
-└── report.md                # Laporan desain (Bab 1–7)
-```
+
+### `GET /audit?topic=<topic>`
+
+Mengembalikan rekaman (log) setiap pesanan masuk, baik itu "processed" (unik) atau "duplicate" dari berbagai worker.
 
 ---
 
 ## Cara Build & Run
 
-> **Prasyarat:** Docker dan Docker Compose terinstal.
-> **Port default:** `8080`
+> **Prasyarat:** Docker dan Docker Compose.
 
-### 1. Build Docker Image
+### 1. Menjalankan Seluruh Stack Multi-Service
 
-```bash
-docker build -t uts-aggregator .
-```
-
-### 2. Run (Single Container)
+Sistem menggunakan `docker-compose.yml`. Perintah di bawah ini akan mem-build dan menjalankan: PostgreSQL, Redis, Aggregator, 3 Worker, dan Publisher Simulator.
 
 ```bash
-docker run -p 8080:8080 uts-aggregator
+docker compose up --build -d
 ```
 
-Service akan tersedia di `http://localhost:8080`.
+Tunggu sekitar 10-15 detik hingga database siap dan healthcheck aggregator merespons.
 
-### 3. Run dengan Docker Compose (Aggregator + Publisher)
+### 2. Memeriksa Statistik Real-Time
+
+Sistem default men-generate 20.000 event dengan 30% duplikat secara otomatis saat Compose di-up. Anda bisa cek di:
 
 ```bash
-docker compose up -d --build
+curl -s http://localhost:8080/stats
 ```
 
-Compose akan menjalankan dua service:
+### 3. Menguji Beban Berat (Stress Test)
 
-| Service | Deskripsi |
-|---------|-----------|
-| `aggregator` | FastAPI event aggregator (port 8080) |
-| `publisher` | Python publisher simulator |
+Untuk membuktikan ketahanan sistem dengan **>20.000 event** dengan berbagai tingkat duplikat:
 
-### 4. Kirim Event via Publisher Simulator
-
-**200 event, 20% duplikat (default):**
-```bash
-docker compose run --rm publisher
-```
-
-**5000 event, 20% duplikat:**
 ```bash
 docker compose run --rm \
-  -e TOTAL=5000 \
-  -e DUPLICATE_RATIO=0.2 \
-  -e BATCH_SIZE=250 \
-  -e CONCURRENCY=8 \
+  -e TOTAL=25000 \
+  -e DUPLICATE_RATIO=0.35 \
+  -e CONCURRENCY=10 \
   publisher
 ```
 
-**5000 event, 50% duplikat:**
-```bash
-docker compose run --rm \
-  -e TOTAL=5000 \
-  -e DUPLICATE_RATIO=0.5 \
-  -e BATCH_SIZE=250 \
-  -e CONCURRENCY=8 \
-  publisher
-```
+### 4. Membuktikan Persistensi Data (Crash Test)
 
-### 5. Cek Stats
-
-```bash
-curl -s http://localhost:8080/stats | python3 -m json.tool
-```
-
-### 6. Stop
+Coba hancurkan (down) container dan bangkitkan kembali. Database _volume_ membuat data statistik dan deduplikasi tetap ada.
 
 ```bash
 docker compose down
+docker compose up -d
+curl -s http://localhost:8080/stats
 ```
 
-> **Catatan:** Compose menggunakan volume `aggregator_data` agar file dedup SQLite tidak hilang saat container di-restart.
+_Output stats akan tetap sama seperti sebelumnya._
 
 ---
 
-## Local Development (tanpa Docker)
+## Cara Menjalankan Tests (20 Tests)
+
+Proyek ini dilengkapi dengan 20 _Unit and Integration tests_ yang mencakup validasi skema, duplikasi (berbagai varian), Race Condition Multi-Thread, atomic transactions, hingga konsistensi stats.
+
+Jalankan pengujian menggunakan `pytest` di dalam lingkungan virtual (SQLite in-memory akan digunakan untuk mensimulasikan transaksi PostgreSQL pada Unit Test):
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
+python -m venv .venv
+source .venv/bin/activate  # (Di windows: .venv\Scripts\activate)
 pip install -r requirements.txt
-uvicorn src.main:app --host 0.0.0.0 --port 8080
+PYTHONPATH=. pytest tests/ -v
 ```
 
 ---
 
-## Run Tests
+## Struktur Proyek Baru
 
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-PYTHONPATH=. pytest -q
+```
+project/
+├── aggregator/          # Service API Aggregator & Worker Consumer
+│   ├── main.py          # FastAPI
+│   ├── worker.py        # Redis Consumer (BLPOP)
+│   ├── db.py            # PostgreSQL Transactions & Dedup Logic
+│   ├── models.py        # Pydantic Schemas
+│   └── Dockerfile
+├── publisher/           # Service Publisher Simulator
+│   ├── sim.py           # Generator event & stresstest concurrent
+│   └── Dockerfile
+├── tests/
+│   └── test_aggregator.py # 20 Tests Suite
+├── docker-compose.yml   # Orkestrasi 5 services utama
+├── README.md            # Dokumentasi
+└── report.md            # Laporan Desain Teoritis Bab 1-13
 ```
 
 ---
 
 ## Video Demo (YouTube)
 
-> **Link:** **https://youtu.be/gWdkHKbNF6Y**
->
-> Durasi: 5–8 menit. Mencakup: build, run, kirim event, cek stats, demo deduplikasi.
-
----
-
-## Laporan Desain
-
-Lihat [`report.md`](report.md) untuk penjelasan desain lengkap yang dihubungkan ke materi Bab 1–7 Sistem Terdistribusi beserta sitasi.
-# distributed-system-event-aggregator
+> **Link:** **https://youtu.be/IpkSvQHBKNk**

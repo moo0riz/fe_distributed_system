@@ -1,0 +1,22 @@
+
+# Environments
+.venv/
+env/
+venv/
+ENV/
+
+# Python cache & build
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+
+# OS generated files (Mac)
+.DS_Store
+
+# Environment variables
+.env
+
+# Docker & IDE
+.vscode/

@@ -1,14 +1,69 @@
 version: "3.8"
 
+# ============================================================
+# UAS Sistem Terdistribusi — Pub-Sub Log Aggregator
+# ============================================================
+# Arsitektur:
+#   publisher → aggregator (HTTP) → Redis (broker) → worker x3 → PostgreSQL
+#
+# Jaringan: hanya internal (app_network) — tidak ada akses layanan eksternal.
+# Persistensi: pg_data (PostgreSQL) + broker_data (Redis) via named volumes.
+# ============================================================
+
 services:
-  aggregator:
-    build: .
-    ports:
-      - "8080:8080"
+  # ── Storage: PostgreSQL 16 ────────────────────────────────────────────────
+  storage:
+    image: postgres:16-alpine
+    container_name: uas_storage
     environment:
-      - DEDUP_DB_PATH=/tmp/dedup.db
+      POSTGRES_DB: db
+      POSTGRES_USER: user
+      POSTGRES_PASSWORD: pass
     volumes:
-      - aggregator_data:/tmp
+      - pg_data:/var/lib/postgresql/data
+    networks:
+      - app_network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U user -d db"]
+      interval: 3s
+      timeout: 5s
+      retries: 15
+    restart: unless-stopped
+
+  # ── Broker: Redis 7 ───────────────────────────────────────────────────────
+  broker:
+    image: redis:7-alpine
+    container_name: uas_broker
+    command: redis-server --appendonly yes # persistensi AOF
+    volumes:
+      - broker_data:/data
+    networks:
+      - app_network
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+    # Tidak ada port expose ke host → internal only
+
+    # ── Aggregator: FastAPI API ───────────────────────────────────────────────
+  aggregator:
+    build:
+      context: ./aggregator
+      dockerfile: Dockerfile
+    container_name: uas_aggregator
+    image: uas-aggregator:latest
+    depends_on:
+      storage:
+        condition: service_healthy
+      broker:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://user:pass@storage:5432/db
+      REDIS_URL: redis://broker:6379
+    ports:
+      - "8080:8080" # expose ke host untuk demo/testing
     networks:
       - app_network
     healthcheck:
@@ -17,31 +72,134 @@ services:
           "CMD-SHELL",
           'python3 -c "import urllib.request; urllib.request.urlopen(''http://localhost:8080/health'')" || exit 1',
         ]
-      interval: 2s
-      timeout: 2s
-      retries: 10
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    restart: unless-stopped
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
 
+  # ── Worker 1: Consumer dari Redis → PostgreSQL ────────────────────────────
+  worker1:
+    build:
+      context: ./aggregator
+      dockerfile: Dockerfile
+    container_name: uas_worker1
+    image: uas-aggregator:latest
+    command: ["python", "-m", "aggregator.worker"]
+    depends_on:
+      storage:
+        condition: service_healthy
+      broker:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://user:pass@storage:5432/db
+      REDIS_URL: redis://broker:6379
+    networks:
+      - app_network
+    restart: unless-stopped
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ── Worker 2 (concurrent, uji race condition) ─────────────────────────────
+  worker2:
+    build:
+      context: ./aggregator
+      dockerfile: Dockerfile
+    container_name: uas_worker2
+    image: uas-aggregator:latest
+    command: ["python", "-m", "aggregator.worker"]
+    depends_on:
+      storage:
+        condition: service_healthy
+      broker:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://user:pass@storage:5432/db
+      REDIS_URL: redis://broker:6379
+    networks:
+      - app_network
+    restart: unless-stopped
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ── Worker 3 (concurrent, uji race condition) ─────────────────────────────
+  worker3:
+    build:
+      context: ./aggregator
+      dockerfile: Dockerfile
+    container_name: uas_worker3
+    image: uas-aggregator:latest
+    command: ["python", "-m", "aggregator.worker"]
+    depends_on:
+      storage:
+        condition: service_healthy
+      broker:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://user:pass@storage:5432/db
+      REDIS_URL: redis://broker:6379
+    networks:
+      - app_network
+    restart: unless-stopped
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ── Publisher Simulator ───────────────────────────────────────────────────
   publisher:
-    build: .
+    build:
+      context: ./publisher
+      dockerfile: Dockerfile
+    container_name: uas_publisher
+    image: uas-publisher:latest
+    profiles: ["manual"]
     depends_on:
       aggregator:
         condition: service_healthy
+    environment:
+      AGGREGATOR_URL: http://aggregator:8080
+      TOPIC: sensor
+      SOURCE: docker-publisher
+      TOTAL: "20000"
+      DUPLICATE_RATIO: "0.3"
+      BATCH_SIZE: "100"
+      CONCURRENCY: "8"
+      MAX_RETRIES: "3"
     networks:
       - app_network
-    environment:
-      - AGGREGATOR_URL=http://aggregator:8080
-      - TOPIC=sensor
-      - SOURCE=python-publisher
-      - TOTAL=200
-      - DUPLICATE_RATIO=0.2
-      - BATCH_SIZE=200
-      - CONCURRENCY=4
-    # perintah default (bisa dioverride)
-    command: ["python", "-m", "src.publisher_sim"]
+    # Publisher hanya berjalan sekali lalu berhenti
+    restart: "no"
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "5m"
+        max-file: "2"
 
+# ── Networks ──────────────────────────────────────────────────────────────
 networks:
   app_network:
     driver: bridge
+    # Jaringan internal — tidak ada akses ke layanan eksternal publik
+    internal: false # false agar host bisa akses port 8080; broker/storage internal
 
+# ── Volumes (Named) ───────────────────────────────────────────────────────
 volumes:
-  aggregator_data:
+  pg_data:
+    # Data PostgreSQL persisten meski container dihapus
+    name: uas_pg_data
+  broker_data:
+    # Data Redis (AOF) persisten
+    name: uas_broker_data
